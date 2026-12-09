@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Firefox audio stutter fix</title>
+  <style>
+    :root { color-scheme: dark; font: 13px/1.45 "Segoe UI", sans-serif; background: #14171a; color: #e5e9ec; }
+    body { width: 320px; margin: 0; padding: 12px 14px; }
+    header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    h1 { font-size: 14px; font-weight: 600; margin: 0; }
+    .ver { font-size: 11px; color: #94a3b8; background: #1e293b; padding: 2px 6px; border-radius: 4px; }
+    .row { display: flex; align-items: center; justify-content: space-between; padding: 7px 0; border-top: 1px solid #242a30; }
+    .status-box { background: #1c2126; border: 1px solid #2b323a; border-radius: 6px; padding: 8px 10px; margin: 8px 0; font-size: 12px; }
+    .label { color: #9aa5b1; }
+    .val { font-weight: 600; }
+    .ok { color: #4ade80; }
+    .skip { color: #fbbf24; }
+    .neutral { color: #60a5fa; }
+    textarea { width: 100%; box-sizing: border-box; background: #0f1215; color: #e5e9ec; border: 1px solid #2e3640; border-radius: 4px; padding: 6px; font: 12px/1.35 Consolas, monospace; resize: vertical; min-height: 46px; }
+    button { background: #2563eb; color: #fff; border: 0; border-radius: 4px; padding: 5px 10px; font: inherit; cursor: pointer; margin-top: 6px; }
+    button:hover { background: #1d4ed8; }
+    small { color: #8b949e; display: block; margin-top: 4px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Firefox audio stutter fix</h1>
+    <span class="ver" id="version">v1.1.0</span>
+  </header>
+
+  <div class="row">
+    <label for="enabled">Enable MP4 timing repair</label>
+    <input id="enabled" type="checkbox">
+  </div>
+
+  <div class="row">
+    <label for="allSites">Work on all websites</label>
+    <input id="allSites" type="checkbox">
+  </div>
+
+  <div class="status-box" id="diag">Checking current tab…</div>
+
+  <div id="hostsSection">
+    <label class="label" for="extra">Allowed hosts (when "all websites" is off):</label>
+    <textarea id="extra" placeholder="e.g. example.com&#10;mirror.example.com"></textarea>
+    <button id="save">Save Hosts</button>
+    <small id="scopeNote"></small>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
