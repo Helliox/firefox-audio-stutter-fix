@@ -3,7 +3,8 @@
 A Firefox extension that fixes MP4 audio stuttering caused by irregular AAC sample timing, without re-encoding or downloading the entire video before playback.
 
 ## Overview
-<img width="352" height="316" alt="obraz" src="https://github.com/user-attachments/assets/fa5603e5-ab6c-4dbe-8ad0-85c422accecc" />
+<img width="345" height="311" alt="obraz" src="https://github.com/user-attachments/assets/2fa5452a-88ea-4a53-9581-e4f331c90c76" />
+
 
 MP4 Audio Stutter Fix addresses a specific audio playback issue in Firefox where irregular AAC sample timing causes audible stuttering and interruptions during MP4 video playback.
 
