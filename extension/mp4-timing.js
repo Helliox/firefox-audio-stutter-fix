@@ -126,6 +126,7 @@
       out.push(hdr);
       off = hdr.end;
     }
+    if (off !== end) throw new RangeError("malformed_child_box");
     return out;
   }
 
@@ -185,15 +186,18 @@
    */
   function parseEsds(bytes, esdsBox) {
     let p = esdsBox.contentStart + 4; // skip FullBox version/flags
-    const end = esdsBox.end;
+    let end = esdsBox.end;
+    let codec;
     while (p < end) {
       const tag = bytes[p++];
       const { len, nextPos } = readDescriptorLength(bytes, p, end);
       p = nextPos;
-      const descEnd = Math.min(end, p + len);
+      const descEnd = p + len;
+      if (descEnd > end || !len) return null;
       if (tag === 0x03) {
         // ES_Descriptor: ES_ID (2B) + flags (1B) + optional fields
         if (p + 3 > descEnd) return null;
+        end = descEnd;
         const flags = bytes[p + 2];
         p += 3;
         if (flags & 0x80) p += 2; // streamDependenceFlag
@@ -207,6 +211,8 @@
       if (tag === 0x04) {
         // DecoderConfigDescriptor: 13 fixed bytes before DecoderSpecificInfo
         if (p + 13 > descEnd) return null;
+        end = descEnd;
+        codec = bytes[p];
         p += 13;
         continue;
       }
@@ -229,28 +235,31 @@
           sampleRate = AAC_SAMPLE_RATES[srIdx];
         }
         const chCfg = br.readBits(4);
-        if (chCfg === null || !sampleRate) return null;
+        if (chCfg === null || chCfg > 7 || !sampleRate) return null;
 
         let frameLength = 1024;
         if (aot === 5 || aot === 29) {
           // SBR / PS: extension sample rate
           const extSrIdx = br.readBits(4);
-          if (extSrIdx === 15) br.readBits(24);
+          if (extSrIdx === null || (extSrIdx === 15 ? !br.readBits(24) : extSrIdx >= AAC_SAMPLE_RATES.length)) return null;
           let extAot = br.readBits(5);
           if (extAot === 31) extAot = 32 + (br.readBits(6) || 0);
+          if (!GASPECIFIC_OBJECT_TYPES.has(extAot)) return null;
           if (extAot === 22) frameLength = 960;
           else if (GASPECIFIC_OBJECT_TYPES.has(extAot)) {
             const flf = br.readBits(1);
+            if (flf === null) return null;
             if (flf === 1) frameLength = 960;
           }
         } else if (GASPECIFIC_OBJECT_TYPES.has(aot)) {
           const flf = br.readBits(1);
+          if (flf === null) return null;
           if (flf === 1) frameLength = 960;
         } else {
           // Unsupported non-GA AAC profile
           return null;
         }
-        return { audioObjectType: aot, sampleRate, frameLength };
+        return { audioObjectType: aot, sampleRate, frameLength, codec, chCfg };
       }
       p = descEnd;
     }
@@ -270,6 +279,7 @@
     let subStart = mp4a.contentStart + 28;
     if (entryVersion === 1) subStart += 16;
     else if (entryVersion === 2) subStart += 36;
+    else if (entryVersion !== 0) return null;
     const headerSampleRate = view.getUint32(mp4a.contentStart + 24) / 65536;
     const subBoxes = findChildBoxes(bytes, view, subStart, mp4a.end);
     let esds = findBox(subBoxes, "esds");
@@ -411,8 +421,20 @@
     const edtsBox = findBox(children, "edts");
     const elstBox = edtsBox ? findBox(findChildBoxes(bytes, view, edtsBox.contentStart, edtsBox.end), "elst") : null;
 
+    const sizeBox = findBox(stblChildren, "stsz") || findBox(stblChildren, "stz2");
+    let sampleCount = null;
+    if (sizeBox) {
+      const start = sizeBox.contentStart;
+      if (start + 12 > sizeBox.end || view.getUint8(start) !== 0) return null;
+      sampleCount = view.getUint32(start + 8);
+      const bits = sizeBox.type === "stz2" ? view.getUint8(start + 7) :
+        (view.getUint32(start + 4) ? 0 : 32);
+      if (sizeBox.type === "stz2" && ![4, 8, 16].includes(bits)) return null;
+      if (start + 12 + Math.ceil(sampleCount * bits / 8) > sizeBox.end) return null;
+    }
+    if (["stts", "ctts", "stsd"].some(type => findBoxes(stblChildren, type).length > 1)) return null;
     return {
-      handlerType,
+      handlerType, sampleCount, hasCtts: !!cttsBox,
       tkhd: parseTkhdDuration(view, tkhdBox),
       mdhd: parseHeaderTimescaleDuration(view, mdhdBox),
       elst: elstBox ? parseElst(view, elstBox) : [],
@@ -429,8 +451,39 @@
    * Returns:
    *   { status: "affected" | "unaffected" | "unsupported", reason?, rate?, origDuration?, patchedDuration?, maxDeviationMs?, details? }
    */
+  function driftFactor(offset, timestamp) {
+    if (!Number.isFinite(offset) || !Number.isFinite(timestamp) || timestamp <= 0 ||
+        Math.abs(offset) > timestamp * 0.1) return null;
+    return 1 + offset / timestamp;
+  }
+
   function analyzeAndPatchMoov(moovBytes, options = {}) {
+    try {
+      return inspectMoov(moovBytes, options);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      return { status: "unsupported", reason: "malformed_box_bounds" };
+    }
+  }
+
+  function inspectMoov(moovBytes, options) {
     const mutate = options.mutate !== false;
+    const auto = options.drift?.mode === "auto";
+    const factor = options.drift && !auto ? driftFactor(options.drift.offset, options.drift.timestamp) : 1;
+    if (!factor) return { status: "unsupported", reason: "invalid_drift" };
+    const manual = factor !== 1;
+    const stutter = options.stutter !== false;
+
+    const force = stutter && options.force === true;
+    const bypassed = [];
+    const stats = { bypassed };
+    const reject = reason => ({ status: "unsupported", reason, details: stats });
+    // Detection and sync quality are optional. Structural checks below always apply.
+    function skipHeuristic(reason) {
+      if (!force) return true;
+      bypassed.push(reason);
+      return false;
+    }
     const maxSyncDeviationMs = options.maxSyncDeviationMs ?? 350;
     const minGapExcessSeconds = options.minGapExcessSeconds ?? 0.05;
 
@@ -449,6 +502,7 @@
     }
 
     const trakBoxes = findBoxes(moovChildren, "trak");
+    if (findBox(moovChildren, "mvex") || trakBoxes.length !== 2) return reject("unsupported_track_layout");
     const videoTracks = [];
     const audioTracks = [];
     for (const tb of trakBoxes) {
@@ -471,19 +525,34 @@
       return { status: "unsupported", reason: "missing_timing_boxes" };
     }
 
+    for (const track of [vTrack, aTrack]) {
+      if (!track.mdhd.timescale || !track.mdhd.duration || !track.tkhd.duration ||
+          !Number.isSafeInteger(track.mdhd.duration) || !Number.isSafeInteger(track.tkhd.duration)) {
+        return reject("invalid_track_clock_or_duration");
+      }
+      if (!track.elst || (track.hasCtts && (!track.ctts || track === aTrack))) return reject("unsupported_timing_table");
+      if (!track.stts.entryCount || ((force || manual) && track.sampleCount === null)) return reject("missing_sample_table");
+    }
     const mp4a = parseMp4a(moovBytes, view, aTrack.stsdBox);
     if (!mp4a || !mp4a.asc) {
       return { status: "unsupported", reason: "not_aac_mp4a" };
     }
 
+    if (![0x40, 0x66, 0x67, 0x68].includes(mp4a.asc.codec) ||
+        ![1, 2, 3, 4, 5, 29].includes(mp4a.asc.audioObjectType) || !mp4a.asc.chCfg) {
+      return reject("unsupported_aac_config");
+    }
     const audioTimescale = aTrack.mdhd.timescale;
     const coreSampleRate = mp4a.asc.sampleRate;
     const baseFrameLen = mp4a.asc.frameLength; // 1024 or 960
     const nominalFloat = baseFrameLen * (audioTimescale / coreSampleRate);
+    Object.assign(stats, { coreSampleRate, audioTimescale, frameSamples: baseFrameLen });
     const nominalDelta = Math.round(nominalFloat);
-    if (!Number.isFinite(nominalFloat) || Math.abs(nominalFloat - nominalDelta) > 1e-6 || nominalDelta <= 0) {
-      return { status: "unsupported", reason: "non_integer_nominal_frame_delta" };
+    if (!Number.isFinite(nominalFloat) || Math.abs(nominalFloat - nominalDelta) > 1e-6 || nominalDelta <= 0 || nominalDelta > MAX_U32) {
+      return reject("non_integer_nominal_frame_delta");
     }
+
+    stats.nominalDelta = nominalDelta;
 
     // Validate edit lists on both tracks
     function validateElst(entries) {
@@ -495,7 +564,7 @@
           if (e.segmentDuration > 0) return { active: null, hasUnsupported: true };
           continue;
         }
-        if (e.mediaRateInt !== 1 || e.mediaRateFrac !== 0 || active !== null) {
+        if (e.mediaTime < 0 || !Number.isSafeInteger(e.mediaTime) || !Number.isSafeInteger(e.segmentDuration) || e.mediaRateInt !== 1 || e.mediaRateFrac !== 0 || active !== null) {
           return { active: null, hasUnsupported: true };
         }
         active = e;
@@ -526,6 +595,7 @@
       const off = aTrack.stts.entriesStart + i * 8;
       const count = view.getUint32(off);
       const delta = view.getUint32(off + 4);
+      if (!count || !delta) return reject("invalid_audio_stts");
       totalPackets += count;
       totalOrigTicks += count * delta;
       if (delta === nominalDelta) {
@@ -538,44 +608,123 @@
       }
     }
 
-    if (totalPackets < 10) {
-      return { status: "unaffected", reason: "too_few_audio_packets" };
+    if (totalPackets > MAX_U32 || (aTrack.sampleCount !== null && totalPackets !== aTrack.sampleCount)) {
+      return reject("audio_sample_count_mismatch");
     }
-
-    // Must predominantly consist of nominal AAC frames, with recurring longer packets
-    const nominalRatio = nominalPackets / totalPackets;
-    const excessSeconds = excessTicks / audioTimescale;
-    if (longPackets < 2 || excessSeconds < minGapExcessSeconds) {
-      return { status: "unaffected", reason: "no_significant_stts_gaps" };
-    }
-    if (nominalRatio < 0.75 || shortPackets > 1) {
-      return { status: "unsupported", reason: "irregular_audio_stts_distribution" };
-    }
-
     const compactTotalTicks = totalPackets * nominalDelta;
-    if (compactTotalTicks <= primingTicks || totalOrigTicks <= primingTicks) {
-      return { status: "unsupported", reason: "invalid_priming_vs_duration" };
+    if (!Number.isSafeInteger(totalOrigTicks) || !Number.isSafeInteger(compactTotalTicks)) {
+      return reject("audio_duration_overflow");
     }
-
-    const originalPlayableTicks = totalOrigTicks - primingTicks;
-    const compactPlayableTicks = compactTotalTicks - primingTicks;
-
+    Object.assign(stats, {
+      coreSampleRate, frameSamples: baseFrameLen, audioTimescale, nominalDelta, totalPackets,
+      longPackets, shortPackets, nominalPackets, sttsEntries: aTrack.stts.entryCount,
+      originalAudioTicks: aTrack.mdhd.duration, originalSttsTicks: totalOrigTicks,
+      compactTotalTicks, gapTicksBefore: excessTicks, shortfallTicks: compactTotalTicks - totalOrigTicks + excessTicks,
+      exampleRuns: Array.from({ length: Math.min(6, aTrack.stts.entryCount) }, (_, i) => {
+        const pos = aTrack.stts.entriesStart + i * 8;
+        return [view.getUint32(pos), view.getUint32(pos + 4)];
+      })
+    });
     // Choose the largest power-of-2 precision <= 32 that avoids 32-bit overflow in v0 fields
+    let videoSamples = 0, cttsSamples = 0, videoTicks = 0;
     let maxVideoDelta = 0;
     for (let i = 0; i < vTrack.stts.entryCount; i++) {
       const d = view.getUint32(vTrack.stts.entriesStart + i * 8 + 4);
+      const count = view.getUint32(vTrack.stts.entriesStart + i * 8);
+      if (!count || !d) return reject("invalid_video_stts");
+      videoSamples += count;
+      videoTicks += count * d;
       if (d > maxVideoDelta) maxVideoDelta = d;
     }
     let maxAbsCtts = 0;
     if (vTrack.ctts) {
       for (let i = 0; i < vTrack.ctts.entryCount; i++) {
         const off = vTrack.ctts.entriesStart + i * 8 + 4;
+        const count = view.getUint32(off - 4);
+        if (!count) return reject("invalid_video_ctts");
+        cttsSamples += count;
         const c = vTrack.ctts.version === 1 ? Math.abs(view.getInt32(off)) : view.getUint32(off);
         if (c > maxAbsCtts) maxAbsCtts = c;
       }
     }
 
-    const approxInvRate = originalPlayableTicks / compactPlayableTicks;
+    if (videoSamples > MAX_U32 || (vTrack.sampleCount !== null && videoSamples !== vTrack.sampleCount) ||
+        (vTrack.ctts && cttsSamples !== videoSamples)) return reject("video_sample_count_mismatch");
+    // Only repair a uniform AAC-LC timestamp error corroborated by the
+    // independent media and presentation clocks. Never fit a rate to track lengths.
+    {
+      const table = aTrack.stts;
+      const first = table.entriesStart;
+      const delta = view.getUint32(first + 4);
+      const tail = table.entryCount === 2 && view.getUint32(first + 8) === 1
+        ? view.getUint32(first + 12) : 0;
+      const corrected = view.getUint32(first) * nominalDelta + tail;
+      const seconds = vTrack.tkhd.duration / mvhd.timescale;
+      const offset = (totalOrigTicks - corrected) / audioTimescale;
+      const consistent = track => track.sampleCount !== null &&
+        track.tkhd.duration === mvhd.duration;
+      // Finish the clock analysis before any stutter heuristic or override.
+      // Later repair decisions must not reinterpret a completed negative result.
+      const clockSupported = mp4a.asc.audioObjectType === 2 && mp4a.headerSampleRate === coreSampleRate &&
+        audioTimescale === coreSampleRate && baseFrameLen === 1024;
+      const missingCount = aTrack.sampleCount === null || vTrack.sampleCount === null;
+      stats.driftAnalysis = !clockSupported ? {status:"inconclusive", reason:"unsupported_drift_clock"} :
+        missingCount ? {status:"inconclusive", reason:"missing_sample_table"} :
+        {status:"not_confirmed"};
+      if (clockSupported &&
+          (table.entryCount === 1 || (tail > 0 && tail <= nominalDelta && tail < delta)) &&
+          Math.abs(delta / nominalDelta - 1) <= 0.05 && Math.abs(offset) >= 0.1 &&
+          primingTicks <= nominalDelta * 2 && seconds >= 10 && mvhd.timescale >= 1000 &&
+          consistent(aTrack) && consistent(vTrack) &&
+          (!aElstCheck.active || aElstCheck.active.segmentDuration === mvhd.duration) &&
+          (!vElstCheck.active || vElstCheck.active.segmentDuration === mvhd.duration) &&
+          aTrack.mdhd.duration === corrected && videoTicks === vTrack.mdhd.duration &&
+          Math.abs(videoTicks / vTrack.mdhd.timescale - seconds) <= 0.001 &&
+          Math.abs((corrected - primingTicks) / audioTimescale - seconds) <= 0.001) {
+        stats.clockDrift = { factor: delta / nominalDelta, offset };
+        stats.driftAnalysis = {status:"detected", ...stats.clockDrift};
+        // A finding alone never authorizes a write or a rate change.
+        if (!auto && !manual && !force) {
+          return { status: "unaffected", reason: "clock_drift_detected", details: stats };
+        }
+      }
+      if (auto && stats.clockDrift) {
+        // Only this run is corrupt. Keep the final partial packet, edit lists,
+        // video timestamps and native speed intact.
+        if (mutate) view.setUint32(first + 4, nominalDelta);
+        return { status: "affected", rate: 1, origDuration: seconds, patchedDuration: seconds,
+          maxDeviationMs: 0, details: { ...stats, autoClock: true, offset,
+            factor: delta / nominalDelta, gapTicksAfter: 0 } };
+      }
+      if (!stutter && !manual) return { status: "unaffected", reason: "no_confirmed_clock_drift", details: stats };
+    }
+
+    if (!manual && !longPackets) return { status: "unaffected", reason: "no_significant_stts_gaps", details: stats };
+    if (!manual && totalPackets < 10 && skipHeuristic("too_few_audio_packets")) {
+      return { status: "unaffected", reason: "too_few_audio_packets", details: stats };
+    }
+    if (!manual && (longPackets < 2 || excessTicks / audioTimescale < minGapExcessSeconds) &&
+        skipHeuristic("no_significant_stts_gaps")) {
+      return { status: "unaffected", reason: "no_significant_stts_gaps", details: stats };
+    }
+    const hasGaps = longPackets >= 2 && excessTicks / audioTimescale >= minGapExcessSeconds;
+    const compact = stutter && longPackets > 0 && (force || (hasGaps && totalPackets >= 10));
+    Object.assign(stats, { compact, factor });
+    if (longPackets && (nominalPackets / totalPackets < 0.75 || shortPackets > 1) &&
+        skipHeuristic("irregular_audio_stts_distribution")) return reject("irregular_audio_stts_distribution");
+
+    if (compactTotalTicks <= primingTicks || totalOrigTicks <= primingTicks) {
+      return reject("invalid_priming_vs_duration");
+    }
+
+    const originalPlayableTicks = totalOrigTicks - primingTicks;
+    const compactPlayableTicks = compactTotalTicks - primingTicks;
+
+    // A matching sound at T + offset must play in T. Only video timestamps
+    // stretch by the combined factor, so native speed cancels it for picture.
+    const gapRate = compactPlayableTicks / originalPlayableTicks;
+    const targetRate = (compact ? gapRate : 1) * factor;
+    const approxInvRate = 1 / targetRate;
     const vMdhdLimit = vTrack.mdhd.version === 0 ? MAX_U32 : Number.MAX_SAFE_INTEGER;
     const vElstMediaLimit = vElstCheck.active && vElstCheck.active.version === 0 ? MAX_I32 : Number.MAX_SAFE_INTEGER;
     const cttsLimit = vTrack.ctts ? (vTrack.ctts.version === 1 ? MAX_I32 : MAX_U32) : MAX_U32;
@@ -583,7 +732,7 @@
     let precision = 0;
     for (const p of [32, 16, 8, 4, 2, 1]) {
       const scaledTimescale = Math.round(vTrack.mdhd.timescale * p * approxInvRate);
-      if (scaledTimescale > MAX_U32) continue;
+      if (!scaledTimescale || scaledTimescale > MAX_U32) continue;
       if (vTrack.mdhd.duration * p > vMdhdLimit) continue;
       if (maxVideoDelta * p > MAX_U32) continue;
       if (maxAbsCtts * p > cttsLimit) continue;
@@ -593,53 +742,64 @@
     }
 
     if (!precision) {
-      return { status: "unsupported", reason: "timescale_overflow_risk" };
+      return reject("timescale_overflow_risk");
     }
 
     const origVideoTimescale = vTrack.mdhd.timescale;
-    const newVideoTimescale = Math.round(origVideoTimescale * precision * originalPlayableTicks / compactPlayableTicks);
+    const newVideoTimescale = Math.round(origVideoTimescale * precision * approxInvRate);
     const rate = (origVideoTimescale * precision) / newVideoTimescale;
 
-    if (!(rate > 0.80 && rate < 0.9995)) {
-      return { status: "unsupported", reason: `rate_out_of_bounds_${rate.toFixed(4)}` };
+    stats.rate = rate;
+    // A unit rate can still hide large positive and negative timestamp errors.
+    // Gecko mutes audio outside its useful native rate range at normal speed.
+    if (!(rate >= 0.25 && rate <= 4)) return reject("unsupported_native_rate");
+    if (manual && Math.abs(rate / targetRate - 1) * vTrack.tkhd.duration / mvhd.timescale > 0.025) {
+      return reject("insufficient_video_clock_precision");
+    }
+    // Intentional linear drift must never trigger or mask automatic stutter checks.
+    const checkRate = manual ? gapRate : rate;
+    if (compact && !(checkRate > 0.80 && checkRate < 0.9995)) {
+      const reason = `rate_out_of_bounds_${checkRate.toFixed(4)}`;
+      if (skipHeuristic(reason)) return reject(reason);
     }
 
-    // Second pass over audio stts to compute max predicted A/V sync deviation
+    // Within each run the error is linear. Check both endpoints including priming.
     let cumOrig = -primingTicks;
     let cumCompact = -primingTicks;
-    let maxDevSec = 0;
+    const deviation = () => Math.abs(cumCompact / checkRate - cumOrig) / audioTimescale;
+    let maxDevSec = deviation();
     for (let i = 0; i < aTrack.stts.entryCount; i++) {
       const off = aTrack.stts.entriesStart + i * 8;
       const count = view.getUint32(off);
-      const delta = view.getUint32(off + 4);
-      if (count === 1 || delta === nominalDelta) {
-        cumOrig += count * delta;
-        cumCompact += count * nominalDelta;
-        const dev = Math.abs(cumCompact / (rate * audioTimescale) - cumOrig / audioTimescale);
-        if (dev > maxDevSec) maxDevSec = dev;
-      } else {
-        for (let j = 0; j < count; j++) {
-          cumOrig += delta;
-          cumCompact += nominalDelta;
-          const dev = Math.abs(cumCompact / (rate * audioTimescale) - cumOrig / audioTimescale);
-          if (dev > maxDevSec) maxDevSec = dev;
-        }
-      }
+      cumOrig += count * view.getUint32(off + 4);
+      cumCompact += count * nominalDelta;
+      maxDevSec = Math.max(maxDevSec, deviation());
     }
-
-    const maxDeviationMs = maxDevSec * 1000;
+    const maxDeviationMs = hasGaps || compact ? maxDevSec * 1000 : 0;
+    stats.maxDeviationMs = maxDeviationMs;
     if (maxDeviationMs > maxSyncDeviationMs) {
-      return {
-        status: "unsupported",
-        reason: `excessive_sync_deviation_${Math.round(maxDeviationMs)}ms`,
-        maxDeviationMs
-      };
+      const reason = `excessive_sync_deviation_${Math.round(maxDeviationMs)}ms`;
+      if (skipHeuristic(reason)) return { ...reject(reason), maxDeviationMs };
     }
 
-    const origDuration = mvhd.duration / mvhd.timescale;
-    const patchedMovieDuration = Math.round(mvhd.duration * rate);
+    const movieTicks = manual ? vTrack.tkhd.duration : mvhd.duration;
+    const origDuration = movieTicks / mvhd.timescale;
+    const patchedMovieDuration = Math.round(movieTicks * rate);
     const patchedDuration = patchedMovieDuration / mvhd.timescale;
 
+    const audioTicks = compact ? Math.round(compactPlayableTicks / audioTimescale * mvhd.timescale)
+      : aTrack.tkhd.duration;
+    const audioEnd = manual ? Math.min(audioTicks, patchedMovieDuration) : audioTicks;
+    const fits = (field, n) => Number.isSafeInteger(Math.round(n)) && Math.round(n) > 0 &&
+      (field.version !== 0 || Math.round(n) <= MAX_U32);
+    if (!Number.isSafeInteger(mvhd.duration) || !fits(mvhd, patchedMovieDuration) ||
+        !fits(vTrack.tkhd, vTrack.tkhd.duration * rate) || !fits(aTrack.tkhd, audioEnd) ||
+        (compact && !fits(aTrack.mdhd, compactTotalTicks)) ||
+        (aElstCheck.active && !fits(aElstCheck.active, audioEnd)) ||
+        (vElstCheck.active && !fits(vElstCheck.active, vElstCheck.active.segmentDuration * rate))) {
+      return reject("duration_overflow");
+    }
+    let gapTicksAfter = null;
     if (mutate) {
       const writeDur = (info, val) => {
         if (info.version === 0) view.setUint32(info.durationOffset, Math.round(val));
@@ -658,7 +818,7 @@
       };
 
       // Movie & video header durations
-      writeDur(mvhd, mvhd.duration * rate);
+      writeDur(mvhd, patchedMovieDuration);
       writeDur(vTrack.tkhd, vTrack.tkhd.duration * rate);
       if (vElstCheck.active) {
         writeElstSegDur(vElstCheck.active, vElstCheck.active.segmentDuration * rate);
@@ -686,18 +846,22 @@
         }
       }
 
-      // Audio stts -> nominalDelta for all entries
-      for (let i = 0; i < aTrack.stts.entryCount; i++) {
-        view.setUint32(aTrack.stts.entriesStart + i * 8 + 4, nominalDelta);
+      // Drift alone preserves the AAC clock, priming and partial final packet.
+      gapTicksAfter = excessTicks;
+      if (compact) {
+        gapTicksAfter = 0;
+        for (let i = 0; i < aTrack.stts.entryCount; i++) {
+          const pos = aTrack.stts.entriesStart + i * 8;
+          view.setUint32(pos + 4, nominalDelta);
+          gapTicksAfter += view.getUint32(pos) * Math.max(0, view.getUint32(pos + 4) - nominalDelta);
+        }
+        writeDur(aTrack.mdhd, compactTotalTicks);
       }
-
-      // Audio tkhd, elst, mdhd durations
-      const compactAudioMovieTicks = Math.round((compactPlayableTicks * mvhd.timescale) / audioTimescale);
-      writeDur(aTrack.tkhd, compactAudioMovieTicks);
-      if (aElstCheck.active) {
-        writeElstSegDur(aElstCheck.active, compactAudioMovieTicks);
+      if (compact || audioEnd < aTrack.tkhd.duration) {
+        writeDur(aTrack.tkhd, audioEnd);
+        if (aElstCheck.active) writeElstSegDur(aElstCheck.active,
+          compact ? audioEnd : Math.min(audioEnd, aElstCheck.active.segmentDuration));
       }
-      writeDur(aTrack.mdhd, compactTotalTicks);
     }
 
     return {
@@ -707,6 +871,10 @@
       patchedDuration,
       maxDeviationMs,
       details: {
+        ...stats, gapTicksAfter, originalAudioSeconds: aTrack.tkhd.duration / mvhd.timescale,
+        rewrittenAudioSeconds: audioEnd / mvhd.timescale,
+        originalVideoSeconds: vTrack.tkhd.duration / mvhd.timescale,
+        rewrittenVideoSeconds: Math.round(vTrack.tkhd.duration * rate) / mvhd.timescale,
         precision,
         origVideoTimescale,
         newVideoTimescale,
@@ -723,6 +891,7 @@
   }
 
   return {
+    driftFactor,
     scanTopLevel,
     analyzeAndPatchMoov,
     parseEsds

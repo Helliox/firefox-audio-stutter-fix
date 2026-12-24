@@ -21,6 +21,7 @@
   function registerCompensation(payload) {
     if (!payload || !payload.rate) return;
     const info = {
+      attempt: payload.attempt,
       rate: payload.rate,
       origDuration: payload.origDuration,
       patchedDuration: payload.patchedDuration
@@ -31,27 +32,11 @@
   }
 
   function findInfoForVideo(el) {
-    const candidates = [];
-    try {
-      const raw = el.wrappedJSObject || el;
-      if (raw.currentSrc) candidates.push(raw.currentSrc);
-      if (raw.src) candidates.push(raw.src);
-      const attrSrc = el.getAttribute("src");
-      if (attrSrc) {
-        try { candidates.push(new URL(attrSrc, location.href).href); } catch {}
-      }
-      const sources = el.querySelectorAll("source[src]");
-      for (const s of sources) {
-        const sAttr = s.getAttribute("src");
-        if (sAttr) {
-          try { candidates.push(new URL(sAttr, location.href).href); } catch {}
-        }
-      }
-    } catch {}
-    for (const c of candidates) {
-      if (patchedUrls.has(c)) return patchedUrls.get(c);
-    }
-    return null;
+    return patchedUrls.get(mediaUrl(el));
+  }
+
+  function mediaUrl(el) {
+    return (el.currentSrc || el.src || "").split("#")[0];
   }
 
   function applyNativeRate(el, state, emitRateChange = false) {
@@ -72,6 +57,7 @@
     const target = el.wrappedJSObject || el;
     const existingState = elementMeta.get(el);
     if (existingState) {
+      existingState.url = mediaUrl(el);
       existingState.compRate = info.rate;
       existingState.origDuration = info.origDuration;
       applyNativeRate(el, existingState);
@@ -81,6 +67,7 @@
     const currentNativeRate = nativePlaybackRateDesc.get.call(el) || 1;
     const currentNativeDefault = nativeDefaultPlaybackRateDesc.get.call(el) || 1;
     const state = {
+      url: mediaUrl(el),
       compRate: info.rate,
       origDuration: info.origDuration,
       userRate: currentNativeRate,
@@ -144,7 +131,7 @@
         get: exportFunction(() => {
           const d = nativeDurationDesc.get.call(el);
           if (!Number.isFinite(d)) return d;
-          return d / state.compRate;
+          return state.origDuration || d / state.compRate;
         }, target)
       });
 
@@ -152,7 +139,7 @@
         configurable: true,
         enumerable: true,
         get: exportFunction(() => {
-          return nativeCurrentTimeDesc.get.call(el) / state.compRate;
+          return Math.min(state.origDuration || Infinity, nativeCurrentTimeDesc.get.call(el) / state.compRate);
         }, target),
         set: exportFunction((val) => {
           const num = Number(val);
@@ -194,15 +181,37 @@
     }, true);
   }
 
+  // Only native getters can verify the physical clock. The page sees logical values.
+  const reported = new WeakMap();
+  function confirmForce(el, info) {
+    if (!info.attempt || el.readyState < 1 || reported.get(el) === info.attempt) return;
+    const state = elementMeta.get(el);
+    if (!state || !el.currentSrc) return;
+    reported.set(el, info.attempt);
+    browser.runtime.sendMessage({
+      type: "XMD_FORCE_OBSERVED", attempt: info.attempt,
+      observed: { duration: nativeDurationDesc.get.call(el), rate: nativePlaybackRateDesc.get.call(el),
+        pitch: nativePreservesPitchDesc.get.call(el), userRate: state.userRate }
+    }).catch(() => {});
+  }
+
   function checkAndHookVideo(el) {
     if (!el || el.tagName !== "VIDEO") return;
     const info = findInfoForVideo(el);
     if (info) {
       hookVideoInstance(el, info);
+      confirmForce(el, info);
       return;
     }
     // Fallback query in case message arrived slightly out-of-order (e.g. recycled src)
-    const src = el.currentSrc || el.src;
+    const src = mediaUrl(el);
+    const state = elementMeta.get(el);
+    if (state && state.url !== src) {
+      state.compRate = 1;
+      state.origDuration = null;
+      state.url = src;
+      applyNativeRate(el, state);
+    }
     if (src && (src.startsWith("http://") || src.startsWith("https://"))) {
       browser.runtime.sendMessage({ type: "XMD_QUERY_URL_STATE", url: src }).then((res) => {
         if (res && res.matched) {
@@ -217,8 +226,120 @@
     for (const v of videos) checkAndHookVideo(v);
   }
 
+  function releaseVideo(aliases) {
+      // Prevent Firefox from cloning the skipped stream on the forced reload.
+      for (const video of document.querySelectorAll("video")) {
+        if (!aliases.includes((video.currentSrc || video.src).split("#")[0])) continue;
+        video.pause();
+        video.setAttribute("src", "");
+        video.load();
+      }
+  }
+
+  // One optional companion per selected player. Both streams use the
+  // same rewritten media clock. Do not route audio through Web Audio.
+  const companions = new WeakMap();
+  function liveOffset(msg) {
+    const video = Array.from(document.querySelectorAll("video"))
+      .filter(v => mediaUrl(v) === msg.url).sort((a,b) => Number(a.paused)-Number(b.paused))[0];
+    if (!video) return { error: "Video changed. Reopen the popup." };
+    const prior = companions.get(video);
+    if (msg.seconds === undefined) return { seconds: prior?.seconds || 0, error: prior?.error };
+    const seconds = msg.seconds;
+    if (!Number.isFinite(seconds) || Math.abs(seconds)>10) return {error:"Use ±10 seconds or less."};
+    if (!seconds) {
+      prior?.stop?.();
+      companions.delete(video);
+      return {seconds:0};
+    }
+    const duration = nativeDurationDesc.get.call(video);
+    if (!Number.isFinite(duration) || video.mediaKeys || video.srcObject || video.sinkId ||
+        !/^https?:/.test(msg.url) || Math.abs(seconds) >= duration / (elementMeta.get(video)?.compRate || 1))
+      return {error:"Requires a direct, seekable video on the default output."};
+    if (prior?.stop) {
+      prior.seconds = seconds;
+      prior.sync(true);
+      return {seconds};
+    }
+    if (video.muted) return {error:"Video is muted. Enable sound first."};
+    const audio = document.createElement("audio");
+    const controller = new AbortController();
+    const state = {seconds, stop, sync};
+    companions.set(video,state);
+    let waiting = false, starting = false, lastSeek = 0;
+    const listen = (target,event,fn) => target.addEventListener(event,fn,{signal:controller.signal});
+    const timer = setInterval(()=>sync(false),250);
+    function stop(error) {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      clearInterval(timer);
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      if (error) companions.set(video,{error});
+      else companions.delete(video);
+      if (video.muted) video.muted=false;
+    }
+    function sync(force) {
+      if (controller.signal.aborted) return;
+      if (!video.isConnected || mediaUrl(video)!==msg.url || !video.muted || video.sinkId)
+        return stop();
+      audio.volume=video.volume;
+      if (video.paused || video.ended || waiting || video.seeking || video.readyState<3) {
+        audio.pause();
+        return;
+      }
+      if (!audio.readyState) return;
+      const rate = nativePlaybackRateDesc.get.call(video);
+      if (rate<=0 || !Number.isFinite(audio.duration)) return stop("Unsupported playback clock.");
+      const t = nativeCurrentTimeDesc.get.call(video) + state.seconds*(elementMeta.get(video)?.compRate || 1);
+      if (t<0 || t>=audio.duration) { audio.pause(); return; }
+      try {
+        if (audio.playbackRate!==rate) audio.playbackRate=rate;
+        const now = performance.now();
+        if (force || audio.paused || (!audio.seeking && now-lastSeek>1200 && Math.abs(audio.currentTime-t)>0.12)) {
+          audio.currentTime=t;
+          lastSeek=now;
+        }
+        if (audio.paused && !starting) {
+          starting=true;
+          audio.play().catch(e=>{
+            if (e.name!=="AbortError") stop("Separate audio blocked. Original restored.");
+          }).finally(()=>{starting=false;});
+        }
+      } catch { stop("Offset unavailable. Original restored."); }
+    }
+    for (const event of ["pause","seeking","ended","volumechange","ratechange"])
+      listen(video,event,()=>sync(false));
+    listen(video,"waiting",()=>{waiting=true;audio.pause();});
+    listen(video,"playing",()=>{waiting=false;sync(true);});
+    listen(video,"seeked",()=>{waiting=false;sync(true);});
+    listen(video,"emptied",()=>stop());
+    listen(window,"pagehide",()=>stop());
+    listen(audio,"loadedmetadata",()=>sync(true));
+    listen(audio,"error",()=>stop("Audio load failed. Original restored."));
+    video.muted=true;
+    audio.preservesPitch=true;
+    audio.preload="auto";
+    audio.src=msg.url;
+    return {seconds};
+  }
+
   browser.runtime.onMessage.addListener((msg) => {
+    if (msg?.type === "XMD_LIVE_OFFSET") return Promise.resolve(liveOffset(msg));
+    if (msg?.type === "XMD_RELEASE_VIDEO") {
+      releaseVideo(msg.aliases);
+      return Promise.resolve(true);
+    }
+    if (msg?.type === "XMD_LIST_VIDEOS") {
+      const videos = Array.from(document.querySelectorAll("video"));
+      videos.sort((a, b) => Number(a.paused) - Number(b.paused));
+      return Promise.resolve(videos.map(mediaUrl).filter(url => /^https?:/.test(url)));
+    }
     if (msg && msg.type === "XMD_COMPENSATION_READY") {
+      if (msg.forced) {
+        window.addEventListener("pagehide", () => releaseVideo(msg.aliases), { once: true });
+      }
       registerCompensation(msg);
       return Promise.resolve(true);
     }
@@ -228,6 +349,7 @@
   for (const evt of ["loadstart", "loadedmetadata", "play"]) {
     document.addEventListener(evt, (ev) => {
       if (ev.target && ev.target.tagName === "VIDEO") {
+        if (evt === "loadstart") reported.delete(ev.target);
         checkAndHookVideo(ev.target);
       }
     }, true);

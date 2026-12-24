@@ -20,26 +20,81 @@
     button { background: #2563eb; color: #fff; border: 0; border-radius: 4px; padding: 5px 10px; font: inherit; cursor: pointer; margin-top: 6px; }
     button:hover { background: #1d4ed8; }
     small { color: #8b949e; display: block; margin-top: 4px; }
-    .hidden { display: none; }
+    select, input[type=number] { background: #0f1215; border: 1px solid #2e3640; border-radius: 4px; padding: 4px; }
+    input[type=number] { width: 90px; }
+    select { width: 100%; margin-bottom: 4px; }
+    #reset { background: #334155; }
+    button:disabled { opacity: .5; }
+    #driftNote { overflow-wrap: anywhere; }
+    nav {display:flex;gap:6px;margin-bottom:10px}
+    nav button {background:#232931;color:#bbc6d6;flex:1;font-weight:600}
+    nav button[aria-pressed=true] {background:#254573;color:white;box-shadow:inset 0 -2px #60a5fa}
+    nav #settings {flex:0 0 38px;font-size:18px}
+    nav span {display:inline-block;min-width:16px}
+    body.sidebar {width:auto;padding:10px}
+    .sidebar .row,.sidebar #steps {flex-wrap:wrap;gap:4px}
+    .sidebar nav {position:sticky;top:0;background:#14171a;padding-bottom:6px}
+    #steps {display:flex;gap:4px}
+    #steps button {flex:1;background:#334155}
+    #liveNote {margin-top:7px}
   </style>
 </head>
 <body>
   <header>
     <h1>Firefox audio stutter fix</h1>
-    <span class="ver" id="version">v1.1.0</span>
+    <span class="ver" id="version">v1.6.1</span>
   </header>
+  <nav>
+    <button id="stutter" aria-pressed="true"><span id="stutterIcon"></span> Stutter</button>
+    <button id="av" aria-pressed="false"><span id="avIcon"></span> A/V</button>
+    <button id="settings" aria-label="Settings" title="Settings" aria-pressed="false">⚙</button>
+  </nav>
+  <main id="stutterPanel">
 
   <div class="row">
-    <label for="enabled">Enable MP4 timing repair</label>
+    <label for="enabled">Audio Stutter Fix</label>
     <input id="enabled" type="checkbox">
   </div>
 
+  <div class="status-box" id="diag">Checking current tab…</div>
+
+  </main>
+  <main id="avPanel" hidden>
+    <select id="video" aria-label="Media URL"></select>
+    <section class="status-box">
+      <label class="row"><strong>Constant offset (s)</strong><input type="number" step="0.05" min="-10" max="10" value="0" id="constant"></label>
+      <small>+ sound is late · − sound is early</small>
+      <div id="steps"><button data-ms="-100">−100</button><button data-ms="-50">−50</button><button data-ms="50">+50</button><button data-ms="100">+100 ms</button></div>
+      <button id="live">Apply live</button> <button id="clearLive">Reset offset</button>
+      <small id="liveNote" role="status"></small>
+      <small>Extra stream while active. Unmuting the video cancels offset. Reload clears it.</small>
+    </section>
+  <section class="status-box">
+    <div class="row"><label for="drift"><strong>A/V Sync Drift Correction</strong></label>
+      <input type="checkbox" id="drift"></div>
+    <small id="finding" role="status"></small>
+    <div id="clockDetails" hidden></div>
+    <label class="row">Mode <select id="mode" style="width:auto"><option value="auto">Auto</option><option value="manual">Manual</option></select></label>
+    <div id="manualFields">
+    <label class="row">Audio offset (seconds)<input type="number" id="offset" step="any" value="0"></label>
+    <small>Positive for late audio, negative for early audio.</small>
+    <label class="row">Video timestamp (seconds)<input type="number" id="timestamp" step="any" min="0" value="600"></label>
+    </div>
+    <div>Audio speed correction <output id="percent" class="neutral"></output></div>
+    <button id="apply" disabled>Apply</button> <button id="reset" disabled>Reset</button>
+    <small id="driftNote" role="status"></small>
+  </section>
+
+  </main>
+  <main id="settingsPanel" hidden>
+    <div class="row"><strong>Settings</strong></div>
+    <div class="row"><label for="keepVisible">Keep window visible</label>
+      <input id="keepVisible" type="checkbox"></div>
+    <small id="keepNote" role="status">Open in the Firefox sidebar. Follows the active tab.</small>
   <div class="row">
     <label for="allSites">Work on all websites</label>
     <input id="allSites" type="checkbox">
   </div>
-
-  <div class="status-box" id="diag">Checking current tab…</div>
 
   <div id="hostsSection">
     <label class="label" for="extra">Allowed hosts (when "all websites" is off):</label>
@@ -48,6 +103,8 @@
     <small id="scopeNote"></small>
   </div>
 
+  </main>
+  <script src="mp4-timing.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

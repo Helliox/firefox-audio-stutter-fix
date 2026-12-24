@@ -20,6 +20,109 @@ const urlStates = new Map();
 const knownAffectedUrls = new Set();
 // tabId -> latest diagnostics for popup
 const tabDiagnostics = new Map();
+// Forced bytes must never enter the shared URL cache or persistent affected list.
+const overrides = new Map();
+// This CDN signs each redirect separately, including subsequent Range requests.
+// Only compare identities. Never change the network URL or the shared cache key.
+function signedVideoIdentity(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:" || !/^video[0-9]+\.xmegadrive\.com$/.test(u.hostname) ||
+        u.pathname !== "/remote_control.php" || !u.searchParams.get("acctoken")) return null;
+    const files = u.searchParams.getAll("file");
+    if (files.length !== 1 || !/\.mp4$/i.test(files[0])) return null;
+    u.searchParams.delete("acctoken");
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+// One measurement per selected URL within its tab. The entry object is
+// also its cache key, so edits cannot reuse an earlier patched moov.
+const measurements = new Map();
+let settingsEpoch = 0;
+function resolvedUrl(source) {
+  let url = source;
+  for (let i = 0; i < redirectTargets.size && redirectTargets.has(url); i++) {
+    url = redirectTargets.get(url);
+  }
+  return url;
+}
+function identityOf(url) {
+  return signedVideoIdentity(url) || url;
+}
+function measurement(tabId, url) {
+  const entries = measurements.get(tabId);
+  if (!entries || !url) return null;
+  return entries.get(identityOf(resolvedUrl(url))) || entries.get(identityOf(url)) || null;
+}
+function dropMeasurements(tabId) {
+  for (const entry of measurements.get(tabId)?.values() || []) urlStates.delete(entry);
+  measurements.delete(tabId);
+}
+
+function mediaRequestKey(details) {
+  const request = overrides.get(details.tabId);
+  if (request?.identity && request.url !== details.url && details.type === "media" &&
+      signedVideoIdentity(details.url) === request.identity) {
+    request.url = details.url;
+    trace(request, "signed_url_refreshed");
+  }
+  const key = cacheKey(details.tabId, details.url);
+  if (key?.drift) key.url = details.url;
+  return key;
+}
+
+function cacheKey(tabId, url) {
+  const request = overrides.get(tabId);
+  if (request && request.url === url) return request;
+  return measurements.get(tabId)?.get(identityOf(url)) || url;
+}
+function clearOverride(tabId) {
+  clearTimeout(overrides.get(tabId)?.timer);
+  urlStates.delete(overrides.get(tabId));
+  overrides.delete(tabId);
+}
+function canForce(d) {
+  if (!d || d.forced) return false;
+  return /^excessive_sync_deviation_\d+ms$|^rate_out_of_bounds_/.test(d.reason) ||
+    d.reason === "irregular_audio_stts_distribution" ||
+    (d.details?.longPackets > 0 && ["no_significant_stts_gaps", "too_few_audio_packets"].includes(d.reason));
+}
+
+let attemptId = 0;
+// Keep URL tokens out of logs. Each request owns its evidence until navigation.
+function trace(request, event, data = {}) {
+  if (overrides.get(request.tabId) !== request) return;
+  console.info("[Force Fix]", request.id, event, data);
+  if (!request.events.includes(event)) request.events.push(event);
+}
+
+function reportForce(request, status, extra = {}) {
+  if (overrides.get(request.tabId) !== request) return;
+  recordDiagnostic(request.tabId, {
+    url: request.url, forced: true, status, events: request.events.slice(),
+    delivered: !!request.delivered, ...request.timing, ...extra
+  });
+}
+
+function checkEvidence(request) {
+  if (!request.delivered || !request.observed) return;
+  const observed = request.observed;
+  const expected = observed.userRate * request.timing.rate;
+  const reason = !Number.isFinite(observed.duration) ||
+    Math.abs(observed.duration - request.timing.patchedDuration) > 0.05 ? "native_duration_mismatch" :
+    !Number.isFinite(observed.rate) || !Number.isFinite(expected) ||
+    Math.abs(observed.rate - expected) > 0.0001 || !observed.pitch ? "native_compensation_mismatch" : null;
+  if (reason) {
+    trace(request, "compensation_unconfirmed", { reason, expected, ...observed });
+    reportForce(request, "unconfirmed", { reason, observed });
+  } else {
+    trace(request, "compensation_applied", { expected, ...observed });
+    reportForce(request, "affected", { observed });
+  }
+}
 
 function isExplicitTargetHost(rawUrl) {
   if (!rawUrl) return false;
@@ -61,7 +164,7 @@ function isExplicitTargetRequest(details) {
 }
 
 function isRequestTargetRelated(details) {
-  if (!enabled) return false;
+  // Passive clock inspection follows the same site scope as repair.
   if (details.tabId < 0) return false;
   if (allSites) return isHttpUrl(details.url);
   return isExplicitTargetRequest(details);
@@ -152,20 +255,39 @@ function concatChunks(chunks, totalLen) {
 
 function recordDiagnostic(tabId, info) {
   if (tabId < 0) return;
+  const request = overrides.get(tabId);
+  // A separate pre-roll player can report clean metadata after the selected video.
+  if (request && info.url !== request.url) {
+    const current = tabDiagnostics.get(tabId);
+    if (["applying", "waiting", "confirming"].includes(current?.status) ||
+        (current?.forced && request.identity && info.status === "unaffected")) return;
+  }
+  if (request && info.url === request.url && info.status !== "applying") clearTimeout(request.timer);
+  const previous = tabDiagnostics.get(tabId);
   tabDiagnostics.set(tabId, { timestamp: Date.now(), ...info });
+  if (previous?.url !== info.url || previous?.reason !== info.reason ||
+      previous?.status !== info.status) {
+    browser.runtime.sendMessage?.({type:"XMD_CLOCK_RESULT",tabId}).catch(()=>{});
+  }
   updateBadge(tabId, info.status);
 }
 
 function updateBadge(tabId, status) {
   let text = "";
   let color = "#475569";
-  if (status === "affected") {
+  if (["applying", "waiting", "confirming"].includes(status)) {
+    text = status === "waiting" ? "WAIT" : "…";
+    color = "#2563eb";
+  } else if (status === "affected") {
     text = "FIX";
     color = "#16a34a";
+  } else if (status === "unaffected" && tabDiagnostics.get(tabId)?.reason === "clock_drift_detected") {
+    text = "A/V";
+    color = "#d97706";
   } else if (status === "unaffected") {
     text = "OK";
     color = "#2563eb";
-  } else if (status === "unsupported") {
+  } else if (status === "unsupported" || status === "unconfirmed") {
     text = "SKIP";
     color = "#d97706";
   }
@@ -178,10 +300,12 @@ function updateBadge(tabId, status) {
 async function notifyTabCompensation(tabId, frameId, payload) {
   if (tabId < 0) return;
   const aliases = [payload.url];
-  for (const [orig, dest] of redirectTargets.entries()) {
-    if (dest === payload.url && !aliases.includes(orig)) aliases.push(orig);
+  for (const orig of redirectTargets.keys()) {
+    if (resolvedUrl(orig) === payload.url && !aliases.includes(orig)) aliases.push(orig);
   }
-  const msg = { type: "XMD_COMPENSATION_READY", ...payload, aliases };
+  const request = overrides.get(tabId);
+  const attempt = request?.url === payload.url ? request.id : null;
+  const msg = { type: "XMD_COMPENSATION_READY", ...payload, aliases, forced: !!attempt, attempt };
 
   // Await delivery to the page content script BEFORE releasing moov bytes so playbackRate
   // compensation is armed synchronously before Firefox fires loadedmetadata/play.
@@ -261,6 +385,8 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   else if (tab && tab.url && !tabStates.has(tabId)) updateTabUrl(tabId, tab.url);
 });
 browser.tabs.onRemoved.addListener((tabId) => {
+  clearOverride(tabId);
+  dropMeasurements(tabId);
   tabStates.delete(tabId);
   tabDiagnostics.delete(tabId);
   for (const key of frameStates.keys()) {
@@ -269,6 +395,16 @@ browser.tabs.onRemoved.addListener((tabId) => {
 });
 browser.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId === 0) {
+    const request = overrides.get(details.tabId);
+    if (request?.pending && request.page === details.url) {
+      request.pending = false;
+      // Firefox resets per-tab badges when the navigation commits.
+      updateBadge(details.tabId, tabDiagnostics.get(details.tabId)?.status);
+    } else {
+      clearOverride(details.tabId);
+      tabDiagnostics.delete(details.tabId);
+      updateBadge(details.tabId, "");
+    }
     updateTabUrl(details.tabId, details.url);
   }
   const tabInfo = tabStates.get(details.tabId);
@@ -281,6 +417,17 @@ browser.webRequest.onBeforeRedirect.addListener(
   (details) => {
     if (!isRequestTargetRelated(details)) return;
     if (isCandidateMediaRequest(details)) {
+      // Resolve an initial selection made before the first redirect. Once
+      // bound to a CDN file, never transfer it to a different file or quality.
+      const entries = measurements.get(details.tabId);
+      const entry = entries?.get(details.url);
+      if (entry && entry.url === details.url && !entry.bound) {
+        entries.delete(details.url);
+        entry.url = details.redirectUrl;
+        entry.bound = true;
+        entries.set(identityOf(entry.url), entry);
+        urlStates.delete(entry);
+      }
       redirectTargets.set(details.url, details.redirectUrl);
       if (redirectTargets.size > 64) {
         redirectTargets.delete(redirectTargets.keys().next().value);
@@ -295,12 +442,14 @@ browser.webRequest.onBeforeRedirect.addListener(
 browser.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (!isRequestTargetRelated(details) || !isCandidateMediaRequest(details)) return {};
-    const state = urlStates.get(details.url);
+    const key = mediaRequestKey(details);
+    if (!enabled && typeof key === "string") return {};
+    const state = urlStates.get(key);
     const reqRange = parseByteRangeHeader(getHeader(details.requestHeaders, "range"));
     const isKnownAffected = knownAffectedUrls.has(details.url) || (state && state.status === "affected");
     const explicitTarget = isExplicitTargetRequest(details);
 
-    let needsFreshMoov = false;
+    let needsFreshMoov = key !== details.url && (!state || state.status === "moov_at_end");
     if (isKnownAffected) {
       if (!state) {
         needsFreshMoov = true;
@@ -352,10 +501,15 @@ browser.webRequest.onHeadersReceived.addListener(
       reqEnd = cr.end;
     }
 
-    const existing = urlStates.get(details.url);
+    const key = mediaRequestKey(details);
+    const force = key === overrides.get(details.tabId);
+    const drift = force ? measurement(details.tabId, details.url)?.drift : key.drift;
+    const epoch = settingsEpoch;
+    const existing = urlStates.get(key);
 
     // Fast path: unaffected or unsupported -> do not touch stream
     if (existing && (existing.status === "unaffected" || existing.status === "unsupported")) {
+      recordDiagnostic(details.tabId, { url: details.url, status: existing.status, reason: existing.reason, details: existing.details, forced: force });
       return {};
     }
 
@@ -364,6 +518,8 @@ browser.webRequest.onHeadersReceived.addListener(
       if (reqEnd < existing.moovStart || reqStart >= existing.moovEnd) {
         return {};
       }
+      if (!force) recordDiagnostic(details.tabId, { url: details.url, status: "affected",
+        rate: existing.rate, maxDeviationMs: existing.maxDeviationMs, details: existing.details });
       // Request overlaps cached patched moov: ensure tab is notified before releasing moov bytes
       const filter = browser.webRequest.filterResponseData(details.requestId);
       let cursor = reqStart;
@@ -455,6 +611,7 @@ browser.webRequest.onHeadersReceived.addListener(
     const filter = browser.webRequest.filterResponseData(details.requestId);
     let chunks = [];
     let bufferedBytes = 0;
+    let waitUntil = 0;
     let phase = "buffering"; // "buffering" | "notifying" | "done"
     let onstopSeen = false;
     const tailDuringNotify = [];
@@ -477,25 +634,49 @@ browser.webRequest.onHeadersReceived.addListener(
       else filter.disconnect();
     };
 
+    function analyze(bytes) {
+      const result = Mp4Timing.analyzeAndPatchMoov(bytes, { force, drift, stutter: enabled });
+      if (force) {
+        for (const reason of result.details?.bypassed || []) {
+          trace(key, reason.startsWith("excessive_sync") ? "sync_threshold_bypassed" :
+            "detection_heuristic_bypassed", { reason });
+        }
+        if (result.status === "affected") trace(key, "metadata_rewritten", result.details);
+      }
+      return result;
+    }
+
+    function skip(result) {
+      const { status, reason, details: stats } = result;
+      getOrSetLru(key, { status, reason, details: stats });
+      if (force) {
+        trace(key, status === "unsupported" ? "hard_rejection" : "no_repair_needed", { reason, stats });
+        reportForce(key, status, { reason, details: stats });
+      } else {
+        recordDiagnostic(details.tabId, { url: details.url, status, reason, details: stats });
+      }
+    }
+
     const handlePatchedMoov = async (buf, res, moovStartGlobal, moovEndGlobal, moovCopy) => {
-      rememberAffectedUrl(details.url);
-      getOrSetLru(details.url, {
+      if (!force && !drift) rememberAffectedUrl(details.url);
+      getOrSetLru(key, {
         status: "affected",
         moovStart: moovStartGlobal,
         moovEnd: moovEndGlobal,
         patchedMoovBytes: moovCopy,
+        details: res.details,
         rate: res.rate,
         origDuration: res.origDuration,
         patchedDuration: res.patchedDuration,
         maxDeviationMs: res.maxDeviationMs
       });
-      recordDiagnostic(details.tabId, {
-        url: details.url,
-        status: "affected",
-        rate: res.rate,
-        maxDeviationMs: res.maxDeviationMs,
-        details: res.details
-      });
+      const timing = { rate: res.rate, maxDeviationMs: res.maxDeviationMs,
+        patchedDuration: res.patchedDuration, origDuration: res.origDuration, details: res.details };
+      if (force) {
+        key.timing = timing;
+        key.observed = null;
+        key.delivered = false;
+      } else recordDiagnostic(details.tabId, { url: details.url, status: "affected", ...timing });
       phase = "notifying";
       chunks = [];
       await notifyTabCompensation(details.tabId, details.frameId, {
@@ -505,7 +686,28 @@ browser.webRequest.onHeadersReceived.addListener(
         patchedDuration: res.patchedDuration,
         maxDeviationMs: res.maxDeviationMs
       });
-      finishWithBytes(buf);
+      if (phase === "done") return;
+      try {
+        finishWithBytes(buf);
+      } catch (error) {
+        urlStates.delete(key);
+        if (force) {
+          trace(key, "delivery_failed", { message: error.message });
+          reportForce(key, "unconfirmed", { reason: "metadata_write_failed" });
+        }
+        try { filter.disconnect(); } catch {}
+        return;
+      }
+      if (force) {
+        key.delivered = true;
+        trace(key, "metadata_delivered", { moovStartGlobal, moovEndGlobal, reqStart, reqEnd });
+        reportForce(key, "confirming");
+        clearTimeout(key.timer);
+        key.timer = setTimeout(() => {
+          if (!key.observed) reportForce(key, "unconfirmed", { reason: "no_media_element_confirmation" });
+        }, 10000);
+        checkEvidence(key);
+      }
     };
 
     filter.ondata = async (event) => {
@@ -517,50 +719,55 @@ browser.webRequest.onHeadersReceived.addListener(
         return;
       }
 
+      if (epoch !== settingsEpoch || key !== cacheKey(details.tabId, details.url)) {
+        chunks.push(chunk);
+        finishWithBytes(null);
+        return;
+      }
       chunks.push(chunk);
       bufferedBytes += chunk.byteLength;
 
       if (bufferedBytes > MAX_PROBE_BYTES) {
-        getOrSetLru(details.url, { status: "unsupported", reason: "moov_exceeds_32mb_cap" });
-        recordDiagnostic(details.tabId, { url: details.url, status: "unsupported", reason: "moov_exceeds_32mb_cap" });
+        skip({ status: "unsupported", reason: "moov_exceeds_32mb_cap" });
         finishWithBytes(null);
         return;
       }
 
+      if (bufferedBytes < waitUntil) return;
       const buf = concatChunks(chunks, bufferedBytes);
 
       if (shouldInspectAtStart) {
         if (buf.length < 16) return;
         const scan = Mp4Timing.scanTopLevel(buf);
         if (scan.boxes.length === 0) {
-          getOrSetLru(details.url, { status: "unsupported", reason: "not_isobmff" });
+          skip({ status: "unsupported", reason: "not_isobmff" });
           finishWithBytes(buf);
           return;
         }
         if (scan.mdatBeforeMoov) {
           if (scan.moovOffsetHint) {
-            getOrSetLru(details.url, { status: "moov_at_end", moovOffsetHint: scan.moovOffsetHint });
+            getOrSetLru(key, { status: "moov_at_end", moovOffsetHint: scan.moovOffsetHint });
           } else {
-            getOrSetLru(details.url, { status: "unsupported", reason: "mdat_size_unknown" });
+            skip({ status: "unsupported", reason: "mdat_size_unknown" });
           }
           finishWithBytes(buf);
           return;
         }
         if (!scan.moovBox || scan.needMoreBytes) {
-          return; // Keep buffering until full moov arrives
+          waitUntil = scan.moovBox?.end || 0;
+          return;
         }
 
         const moovStart = scan.moovBox.start;
         const moovEnd = scan.moovBox.end;
         const moovCopy = new Uint8Array(buf.subarray(moovStart, moovEnd));
-        const res = Mp4Timing.analyzeAndPatchMoov(moovCopy);
+        const res = analyze(moovCopy);
 
         if (res.status === "affected") {
           buf.set(moovCopy, moovStart);
           await handlePatchedMoov(buf, res, moovStart, moovEnd, moovCopy);
         } else {
-          getOrSetLru(details.url, { status: res.status, reason: res.reason });
-          recordDiagnostic(details.tabId, { url: details.url, status: res.status, reason: res.reason });
+          skip(res);
           finishWithBytes(buf);
         }
         return;
@@ -572,10 +779,12 @@ browser.webRequest.onHeadersReceived.addListener(
           : 0;
         if (buf.length < tailScanStart + 16) return;
         const found = findMoovInsideRangeBuffer(buf.subarray(tailScanStart), reqStart + tailScanStart);
-        if (found.needMore) return;
+        if (found.needMore) {
+          waitUntil = tailScanStart + (found.expectedEnd || 0);
+          return;
+        }
         if (found.notFound) {
-          getOrSetLru(details.url, { status: "unsupported", reason: "moov_not_found_at_tail" });
-          recordDiagnostic(details.tabId, { url: details.url, status: "unsupported", reason: "moov_not_found_at_tail" });
+          skip({ status: "unsupported", reason: "moov_not_found_at_tail" });
           finishWithBytes(buf);
           return;
         }
@@ -583,14 +792,13 @@ browser.webRequest.onHeadersReceived.addListener(
           const localStart = tailScanStart + found.localStart;
           const localEnd = tailScanStart + found.localEnd;
           const moovCopy = new Uint8Array(buf.subarray(localStart, localEnd));
-          const res = Mp4Timing.analyzeAndPatchMoov(moovCopy);
+          const res = analyze(moovCopy);
 
           if (res.status === "affected") {
             buf.set(moovCopy, localStart);
             await handlePatchedMoov(buf, res, found.globalStart, found.globalEnd, moovCopy);
           } else {
-            getOrSetLru(details.url, { status: res.status, reason: res.reason });
-            recordDiagnostic(details.tabId, { url: details.url, status: res.status, reason: res.reason });
+            skip(res);
             finishWithBytes(buf);
           }
         }
@@ -614,6 +822,11 @@ browser.webRequest.onHeadersReceived.addListener(
 
     filter.onerror = () => {
       if (phase !== "done") {
+        if (force && phase === "notifying") {
+          urlStates.delete(key);
+          trace(key, "delivery_failed", { message: filter.error });
+          reportForce(key, "unconfirmed", { reason: "metadata_stream_interrupted" });
+        }
         phase = "done";
         try {
           for (let i = 0; i < chunks.length; i++) filter.write(chunks[i]);
@@ -627,7 +840,7 @@ browser.webRequest.onHeadersReceived.addListener(
 
     // Keep inspected moov responses out of HTTP disk cache only on known-affected or explicit targets;
     // unaffected MP4s across other sites cache normally.
-    if (knownAffectedUrls.has(details.url) || isExplicitTargetRequest(details)) {
+    if (force || drift || (enabled && (knownAffectedUrls.has(details.url) || isExplicitTargetRequest(details)))) {
       const respHeaders = setOrReplaceHeader(details.responseHeaders, "Cache-Control", "no-store");
       return { responseHeaders: respHeaders };
     }
@@ -658,6 +871,12 @@ loadSettings();
 
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
+  if (changes.enabled || changes.allSites || changes.extraAllowedHosts) {
+    settingsEpoch++;
+    urlStates.clear();
+    tabDiagnostics.clear();
+    for (const tabId of overrides.keys()) clearOverride(tabId);
+  }
   if (changes.enabled) enabled = changes.enabled.newValue !== false;
   if (changes.allSites) allSites = changes.allSites.newValue !== false;
   if (changes.extraAllowedHosts) {
@@ -670,14 +889,136 @@ browser.storage.onChanged.addListener((changes, area) => {
   });
 });
 
+async function reloadMedia(tabId, url) {
+  const aliases = [url];
+  for (const source of redirectTargets.keys()) if (resolvedUrl(source) === url) aliases.push(source);
+  const frames = await browser.webNavigation.getAllFrames({ tabId });
+  await Promise.all((frames || []).map(({ frameId }) => browser.tabs.sendMessage(tabId,
+    { type: "XMD_RELEASE_VIDEO", aliases }, { frameId }).catch(() => {})));
+  await browser.tabs.reload(tabId, { bypassCache: true });
+}
+
+async function startForce(tabId, url, d) {
+  const page = tabStates.get(tabId)?.url;
+  clearOverride(tabId);
+  const request = { url, page, tabId, identity: signedVideoIdentity(url),
+    pending: true, events: [], id: ++attemptId };
+  overrides.set(tabId, request);
+  trace(request, "requested", { reason: d.reason });
+  reportForce(request, "applying");
+  request.timer = setTimeout(() => {
+    if (overrides.get(tabId) === request && tabDiagnostics.get(tabId)?.status === "applying") {
+      reportForce(request, "waiting");
+      request.timer = setTimeout(() => {
+        if (overrides.get(tabId) === request && tabDiagnostics.get(tabId)?.status === "waiting") {
+          reportForce(request, "unconfirmed", { reason: "matching_video_not_loaded" });
+        }
+      }, 45000);
+    }
+  }, 15000);
+  try {
+    await reloadMedia(tabId, url);
+    return { ok: true };
+  } catch (error) {
+    if (overrides.get(tabId) === request) {
+      clearOverride(tabId);
+      recordDiagnostic(tabId, d);
+    }
+    return { error: error.message };
+  }
+}
+
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return;
+  if (msg.type === "XMD_FORCE_OBSERVED") {
+    const request = overrides.get(sender.tab?.id);
+    if (!request || request.id !== msg.attempt || !request.timing) return;
+    request.observed = msg.observed;
+    checkEvidence(request);
+    return;
+  }
+  if (msg.type === "XMD_FORCE_FIX") {
+    const { tabId, url } = msg;
+    const d = tabDiagnostics.get(tabId);
+    if (!enabled || !canForce(d) || d.url !== url) {
+      return Promise.resolve({ error: "The video or repair settings changed. Reopen the popup." });
+    }
+    return startForce(tabId, url, d);
+  }
+  if (msg.type === "XMD_GET_VIDEOS") {
+    return (async () => {
+      const frames = await browser.webNavigation.getAllFrames({ tabId: msg.tabId });
+      const lists = await Promise.all((frames || []).map(async ({ frameId }) => {
+        try {
+          return await browser.tabs.sendMessage(msg.tabId, { type: "XMD_LIST_VIDEOS" }, { frameId });
+        } catch { return []; }
+      }));
+      const urls = new Map();
+      lists.forEach((list,i) => {
+        for (const url of list || []) if (isHttpUrl(url) && !urls.has(url)) urls.set(url, frames[i].frameId);
+      });
+      const selected = tabDiagnostics.get(msg.tabId)?.url;
+      return Array.from(urls, ([url,frameId]) => ({
+        url, frameId, allowed: allSites || !!tabStates.get(msg.tabId)?.isTarget ||
+          !!frameStates.get(msg.tabId + ":" + frameId)?.isTarget,
+        timingStatus: urlStates.get(cacheKey(msg.tabId,resolvedUrl(url)))?.status, drift: measurement(msg.tabId, url)?.drift,
+        autoResult: (() => {
+          const target = resolvedUrl(url);
+
+          const state = urlStates.get(cacheKey(msg.tabId, target));
+          if (!state || state.status === "moov_at_end") return null;
+          const data = state.details || {};
+          // No completed analysis means parsing stopped before the clock check.
+          const check = data.driftAnalysis || {status:"inconclusive", reason:state.reason};
+          return { ...check, skipped: check.status === "inconclusive",
+            repaired: !!data.autoClock, sampleRate: data.coreSampleRate,
+            nominalDelta: data.nominalDelta, timescale: data.audioTimescale };
+        })(),
+        selected: resolvedUrl(url) === selected
+      })).sort((a, b) => Number(b.selected) - Number(a.selected));
+    })();
+  }
+  if (msg.type === "XMD_SET_DRIFT") {
+    const { url, drift, tabId } = msg;
+    if (!isHttpUrl(url) || (drift && drift.mode !== "auto" && !Mp4Timing.driftFactor(drift.offset, drift.timestamp))) {
+      return Promise.resolve({ error: "Invalid drift measurement." });
+    }
+    if (drift && !allSites && !tabStates.get(tabId)?.isTarget &&
+        !Array.from(frameStates).some(([key, info]) => key.startsWith(tabId + ":") && info.isTarget)) {
+      return Promise.resolve({ error: "Allow this page host before applying drift correction." });
+    }
+    const target = resolvedUrl(url);
+    const identity = identityOf(target);
+    const entries = measurements.get(tabId) || new Map();
+    urlStates.delete(entries.get(identity));
+    entries.delete(identity);
+    if (drift) {
+      entries.set(identity, { tabId, url: target, drift, bound: target !== url });
+      if (entries.size > MAX_CACHED_URLS) {
+        const first = entries.keys().next().value;
+        urlStates.delete(entries.get(first));
+        entries.delete(first);
+      }
+    }
+    if (entries.size) measurements.set(tabId, entries);
+    else measurements.delete(tabId);
+    const request = overrides.get(tabId);
+    const d = tabDiagnostics.get(tabId);
+    if (enabled && request && identityOf(request.url) === identity && d?.forced && d.status === "affected") {
+      // Only carry an explicitly confirmed override through this settings reload.
+      return startForce(tabId, target, d);
+    }
+    tabDiagnostics.delete(tabId);
+    updateBadge(tabId, "");
+    return reloadMedia(tabId, target).then(() => ({ ok: true }));
+  }
   if (msg.type === "XMD_GET_STATUS") {
     const tabId = msg.tabId ?? sender.tab?.id;
     return Promise.resolve({
       enabled,
       allSites,
       extraAllowedHosts,
+      canForce: canForce(tabDiagnostics.get(tabId)),
       diagnostic: tabId != null ? (tabDiagnostics.get(tabId) || null) : null
     });
   }
@@ -689,11 +1030,24 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     return browser.storage.local.set(patch).then(() => ({ ok: true }));
   }
   if (msg.type === "XMD_QUERY_URL_STATE") {
+    if (!allSites && !isExplicitTargetRequest({ tabId: sender.tab?.id, frameId: sender.frameId, documentUrl: sender.url })) {
+      return Promise.resolve({ matched: false });
+    }
     const u = msg.url;
-    const s = urlStates.get(u) || urlStates.get(redirectTargets.get(u));
+    const lookup = url => urlStates.get(cacheKey(sender.tab?.id, url));
+    const resolved = resolvedUrl(u);
+    const s = lookup(resolved);
+    const request = overrides.get(sender.tab?.id);
+    const attempt = request && request.url === resolved ? request.id : null;
+    if (!attempt && (s?.status === "unsupported" || s?.status === "unaffected") && sender.tab && isRequestTargetRelated({
+      tabId: sender.tab.id, frameId: sender.frameId, documentUrl: sender.url
+    })) {
+      recordDiagnostic(sender.tab.id, { url: resolved,
+        status: s.status, reason: s.reason, details: s.details, forced: !!attempt });
+    }
     if (s && s.status === "affected") {
       return Promise.resolve({
-        matched: true,
+        matched: true, attempt,
         rate: s.rate,
         origDuration: s.origDuration,
         patchedDuration: s.patchedDuration
@@ -703,13 +1057,20 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   }
   if (msg.type === "XMD_GET_PATCHED_URLS") {
     const items = [];
-    for (const [u, s] of urlStates.entries()) {
+    const tabId = sender.tab?.id;
+    if (!allSites && !isExplicitTargetRequest({ tabId, frameId: sender.frameId, documentUrl: sender.url })) {
+      return Promise.resolve({ items });
+    }
+    for (const [key, s] of urlStates.entries()) {
+      const u = typeof key === "string" ? key : key.url;
+      if (key !== cacheKey(tabId, u)) continue;
       if (s && s.status === "affected") {
         const aliases = [u];
         for (const [orig, dest] of redirectTargets.entries()) {
           if (dest === u && !aliases.includes(orig)) aliases.push(orig);
         }
         items.push({
+          attempt: typeof key === "string" ? null : key.id,
           url: u,
           aliases,
           rate: s.rate,

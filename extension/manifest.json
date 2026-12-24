@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Audio stutter fix",
-  "version": "1.1.1",
+  "version": "1.6.1",
   "browser_specific_settings": {
     "gecko": {
       "id": "Audio-stutter-fix@local",
@@ -11,7 +11,7 @@
       }
     }
   },
-  "description": "Eliminates AAC STTS silence-insertion audio stuttering during progressive MP4 playback across websites while preserving sync, speed, and seeking.",
+  "description": "Repairs AAC stutter and corrects measured linear A/V drift during progressive MP4 playback across websites while preserving sync, speed, and seeking.",
   "icons": {
     "48": "icons/icon-48.png",
     "96": "icons/icon-96.png",
@@ -22,8 +22,14 @@
       "48": "icons/icon-48.png",
       "96": "icons/icon-96.png"
     },
-    "default_title": "Firefox audio stutter fix v1.1.0",
+    "default_title": "Firefox audio stutter fix v1.6.1",
     "default_popup": "popup.html"
+  },
+  "sidebar_action": {
+    "default_panel": "popup.html?sidebar",
+    "default_title": "Audio stutter fix",
+    "default_icon": "icons/icon-48.png",
+    "open_at_install": false
   },
   "permissions": [
     "webRequest",
