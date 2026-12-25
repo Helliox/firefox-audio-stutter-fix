@@ -4,9 +4,16 @@
 
 Repair AAC stuttering and correct audio/video timing during progressive MP4 playback in Firefox 142 or newer.
 
-[Download v1.6.1](https://github.com/Helliox/firefox-audio-stutter-fix/releases/tag/v1.6.1) · [Installation](#installation)
+[Download v1.6.3](https://github.com/Helliox/firefox-audio-stutter-fix/releases/tag/v1.6.3) · [Installation](#installation)
 
-The GitHub XPI is unsigned and supports temporary installation. The extension appears as **Audio stutter fix** in Firefox.
+The release includes a Mozilla-signed XPI for regular installation and a ZIP with the source files.
+
+## Screenshots
+
+<img src="screenshots/stutter.png" width="342" alt="Stutter tab showing an active Force Fix">
+<img src="screenshots/av-sync.png" width="329" alt="A/V tab with live offset and drift correction controls">
+
+Screenshots show version 1.6.1.
 
 ## Clock diagnostics in 1.6.1
 
@@ -45,6 +52,8 @@ To correct a remaining linear offset, measure with Force Fix active. Apply or Re
 ## Installation
 
 Requires Firefox 142 or newer.
+
+On the release page, download the signed XPI. In Firefox, open `about:addons`, use the gear menu, and choose **Install Add-on From File**.
 
 To test the extension from source:
 

@@ -434,7 +434,7 @@ browser.webRequest.onBeforeRedirect.addListener(
       }
     }
   },
-  { urls: ["<all_urls>"] }
+  { urls: ["http://*/*", "https://*/*"] }
 );
 
 // Only force cache revalidation for URLs known to be affected (or on explicit target hosts),
@@ -476,7 +476,7 @@ browser.webRequest.onBeforeSendHeaders.addListener(
     headers = setOrReplaceHeader(headers, "Cache-Control", "no-cache");
     return { requestHeaders: headers };
   },
-  { urls: ["<all_urls>"] },
+  { urls: ["http://*/*", "https://*/*"] },
   ["blocking", "requestHeaders"]
 );
 
@@ -846,7 +846,7 @@ browser.webRequest.onHeadersReceived.addListener(
     }
     return {};
   },
-  { urls: ["<all_urls>"] },
+  { urls: ["http://*/*", "https://*/*"] },
   ["blocking", "responseHeaders"]
 );
 

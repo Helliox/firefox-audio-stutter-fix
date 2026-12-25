@@ -1,17 +1,19 @@
 {
   "manifest_version": 2,
-  "name": "Audio stutter fix",
-  "version": "1.6.1",
+  "name": "Audio Stutter & A/V Sync Fix",
+  "version": "1.6.3",
   "browser_specific_settings": {
     "gecko": {
       "id": "Audio-stutter-fix@local",
       "strict_min_version": "142.0",
       "data_collection_permissions": {
-        "required": ["none"]
+        "required": [
+          "none"
+        ]
       }
     }
   },
-  "description": "Repairs AAC stutter and corrects measured linear A/V drift during progressive MP4 playback across websites while preserving sync, speed, and seeking.",
+  "description": "Fixes audio stutter in MP4 videos, corrects A/V sync drift, and lets you adjust audio timing in real time without reloading the page.",
   "icons": {
     "48": "icons/icon-48.png",
     "96": "icons/icon-96.png",
@@ -22,12 +24,12 @@
       "48": "icons/icon-48.png",
       "96": "icons/icon-96.png"
     },
-    "default_title": "Firefox audio stutter fix v1.6.1",
+    "default_title": "Audio Stutter & A/V Sync Fix",
     "default_popup": "popup.html"
   },
   "sidebar_action": {
     "default_panel": "popup.html?sidebar",
-    "default_title": "Audio stutter fix",
+    "default_title": "Audio Stutter & A/V Sync Fix",
     "default_icon": "icons/icon-48.png",
     "open_at_install": false
   },
@@ -37,15 +39,24 @@
     "tabs",
     "webNavigation",
     "storage",
-    "<all_urls>"
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
-    "scripts": ["mp4-timing.js", "background.js"]
+    "scripts": [
+      "mp4-timing.js",
+      "background.js"
+    ]
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_start",
       "all_frames": true
     }
