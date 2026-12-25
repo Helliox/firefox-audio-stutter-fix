@@ -53,16 +53,9 @@ To correct a remaining linear offset, measure with Force Fix active. Apply or Re
 
 Requires Firefox 142 or newer.
 
-On the release page, download the signed XPI. In Firefox, open `about:addons`, use the gear menu, and choose **Install Add-on From File**.
-
-To test the extension from source:
-
-1. Download or clone this repository.
-2. Open `about:debugging#/runtime/this-firefox` in Firefox.
-3. Click **Load Temporary Add-on**.
-4. Select the extension's `manifest.json` file.
-
-Temporary installations are removed when Firefox restarts.
+1. [Download the Mozilla-signed XPI](https://github.com/Helliox/firefox-audio-stutter-fix/releases/download/v1.6.3/audio_stutter_fix-1.6.3.xpi).
+2. Open `about:addons` in Firefox, click the gear icon, and select **Install Add-on From File…**.
+3. Select the downloaded `.xpi` file and confirm the installation.
 
 ## Usage
 
